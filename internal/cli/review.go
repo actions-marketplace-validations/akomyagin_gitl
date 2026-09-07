@@ -67,7 +67,8 @@ func newReviewCmd(gf *globalFlags) *cobra.Command {
 			"Without an API key (GITL_API_KEY or llm.api_key) it falls back to a\n" +
 			"deterministic offline review and prints a warning to stderr.\n\n" +
 			"--dry-run prints a cost estimate and exits without calling the API.\n" +
-			"--fail-on gates CI: exit non-zero when the risk level meets the threshold.",
+			"--fail-on gates CI: exits 2 when the risk level meets the threshold\n" +
+			"(exit 1 is reserved for tool/runtime errors, unrelated to the verdict).",
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			staged, err := cmd.Flags().GetBool("staged")
@@ -92,13 +93,15 @@ func newReviewCmd(gf *globalFlags) *cobra.Command {
 	cmd.Flags().String("model", "", "model name")
 	cmd.Flags().String("base-url", "", "LLM API base URL")
 	cmd.Flags().String("format", "", "output format (md | text | json)")
-	cmd.Flags().String("fail-on", "", "exit non-zero when risk meets threshold (never | low | medium | high)")
+	cmd.Flags().String("fail-on", "", "exit 2 when risk meets threshold (never | low | medium | high)")
 	cmd.Flags().Float64("max-cost-usd", 0, "block the request if the estimated cost exceeds this (<=0 disables the guard)")
 	cmd.Flags().Bool("dry-run", false, "print a cost estimate and exit without calling the API")
 	cmd.Flags().Bool("no-cache", false, "skip LLM response cache (always call the API)")
 	cmd.Flags().Bool("no-stream", false, "disable token-by-token streaming (wait for full response)")
 	cmd.Flags().Bool("staged", false, "review staged (indexed, not yet committed) changes instead of a revision range")
+	cmd.Flags().Bool("quiet", false, "suppress the informational offline-mode notice on stderr (errors and review output are unaffected)")
 
+	registerEnumCompletions(cmd)
 	return cmd
 }
 
@@ -321,6 +324,7 @@ func prSource(ctx context.Context, runner *gitlog.Runner, resolver PRResolver, p
 // the CLI-only concerns on top — --dry-run, terminal token streaming, rendering
 // to stdout, and the --fail-on exit-code gate (see review_core.go).
 func runReview(ctx context.Context, cmd *cobra.Command, gf *globalFlags, src diffSource) error {
+	start := time.Now()
 	cfg, err := loadConfig(cmd, gf)
 	if err != nil {
 		return err
@@ -338,12 +342,14 @@ func runReview(ctx context.Context, cmd *cobra.Command, gf *globalFlags, src dif
 	if err != nil {
 		return err
 	}
+	tier := cacheTier(cfg, noCache)
 
 	// LLM response cache (Item 5): serve an equivalent prior review without a
 	// network call. Checked before --dry-run, preserving the historical order:
 	// a warm cache renders the cached review even under --dry-run.
 	if art, ok := plan.lookupCache(); ok {
-		if err := render.RenderWithTemplate(out, art, render.Format(cfg.Output.Format), cfg.Output.TemplateFile); err != nil {
+		stampRunMeta(&art, start, true, tier)
+		if err := render.RenderWithTemplateColor(out, art, render.Format(cfg.Output.Format), cfg.Output.TemplateFile, wantColor(out, cfg)); err != nil {
 			return err
 		}
 		// A cache hit is still a review event: the trend log records the
@@ -364,7 +370,7 @@ func runReview(ctx context.Context, cmd *cobra.Command, gf *globalFlags, src dif
 		}
 	}
 
-	provider, err := selectProvider(errOut, cfg, src.Commits, plan.diff)
+	provider, err := selectProvider(errOut, cfg, src.Commits, plan.diff, wantQuiet(cmd, cfg))
 	if err != nil {
 		return err
 	}
@@ -380,7 +386,7 @@ func runReview(ctx context.Context, cmd *cobra.Command, gf *globalFlags, src dif
 		resp, streamErr := s.Stream(ctx, plan.request(), cw)
 		if streamErr == nil {
 			// Risk header printed after [DONE] — body already written by Stream.
-			fmt.Fprintf(out, "\n---\n%s\n", render.RiskHeaderLine(resp.Risk.Level, resp.Risk.Summary, resp.Risk.Heuristic))
+			fmt.Fprintf(out, "\n---\n%s\n", render.RiskHeaderLineColored(resp.Risk.Level, resp.Risk.Summary, resp.Risk.Heuristic, wantColor(out, cfg)))
 			plan.storeCache(resp)
 			return finishReview(ctx, cfg, src, resp.Risk.Level, resp.Risk.Summary, resp.Risk.Heuristic)
 		}
@@ -395,11 +401,23 @@ func runReview(ctx context.Context, cmd *cobra.Command, gf *globalFlags, src dif
 			"provider", cfg.LLM.Provider)
 	}
 
+	// Buffered wait indicator (U2): the only silent multi-second stretch of a
+	// review. TTY-gated, stderr-only, and never started in offline mode (the
+	// offline provider is local/instant) — the streaming branch above already
+	// provides live-token feedback and is never wrapped.
+	ind := newWaitIndicator(errOut)
+	if !cfg.OfflineMode() {
+		ind.start(waitingForModelMsg)
+	}
 	art, resp, err := plan.complete(ctx, provider)
+	// Stop (and clear the spinner line) unconditionally BEFORE any error
+	// return or stdout render, so stderr is restored first. Idempotent.
+	ind.stop()
 	if err != nil {
 		return err
 	}
-	if err := render.RenderWithTemplate(out, art, render.Format(cfg.Output.Format), cfg.Output.TemplateFile); err != nil {
+	stampRunMeta(&art, start, false, tier)
+	if err := render.RenderWithTemplateColor(out, art, render.Format(cfg.Output.Format), cfg.Output.TemplateFile, wantColor(out, cfg)); err != nil {
 		return err
 	}
 	// Cache store happens AFTER the user sees the review: a slow remote-cache PUT
@@ -503,10 +521,14 @@ func buildArtifact(cfg *config.Config, revRange string, commits []gitlog.Commit,
 
 // selectProvider returns the network client when an API key is configured, or
 // the deterministic offline provider otherwise (printing a warning to errOut —
-// the CLI's stderr — not failing).
-func selectProvider(errOut io.Writer, cfg *config.Config, commits []gitlog.Commit, diff string) (llm.Provider, error) {
+// the CLI's stderr — not failing). quiet suppresses ONLY that informational
+// banner (U9: --quiet / GITL_QUIET / output.quiet, see wantQuiet); real errors
+// from newNetworkClient are returned regardless.
+func selectProvider(errOut io.Writer, cfg *config.Config, commits []gitlog.Commit, diff string, quiet bool) (llm.Provider, error) {
 	if cfg.OfflineMode() {
-		fmt.Fprintln(errOut, "gitl: no LLM API key configured — using deterministic offline review (set GITL_API_KEY for an AI review).")
+		if !quiet {
+			fmt.Fprintln(errOut, "gitl: no LLM API key configured — using deterministic offline review (set GITL_API_KEY for an AI review).")
+		}
 		return llm.NewOffline(commits, diff), nil
 	}
 	return newNetworkClient(cfg)

@@ -28,6 +28,11 @@ var riskOrder = map[string]int{
 	RiskHigh:   3,
 }
 
+// FailOnValues is the canonical --fail-on value set, sentinel first to match
+// the flag's help-text ordering (never | low | medium | high). Used for shell
+// completion; ValidFailOnLevel/riskOrder remain the validation source.
+var FailOnValues = []string{"never", RiskLow, RiskMedium, RiskHigh}
+
 // ValidRiskLevel reports whether level is one of low|medium|high.
 func ValidRiskLevel(level string) bool {
 	switch level {
@@ -192,6 +197,13 @@ func quoteList(items []string) string {
 func ValidFailOnLevel(s string) bool {
 	_, ok := riskOrder[s]
 	return ok
+}
+
+// FailOnLevels lists the valid --fail-on values in rank order (never < low <
+// medium < high). Single source of truth alongside riskOrder/ValidFailOnLevel;
+// returns a fresh slice each call so callers cannot mutate the canonical set.
+func FailOnLevels() []string {
+	return []string{"never", RiskLow, RiskMedium, RiskHigh}
 }
 
 // fencedBlockRe matches a fenced code block, capturing its language tag and

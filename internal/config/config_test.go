@@ -50,6 +50,46 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.Cache.Remote.TimeoutMS != 3000 {
 		t.Errorf("default cache.remote.timeout_ms = %d, want 3000", cfg.Cache.Remote.TimeoutMS)
 	}
+	// Offline banners are loud by default (U9): quiet is strictly opt-in.
+	if cfg.Output.Quiet {
+		t.Error("default output.quiet = true, want false")
+	}
+}
+
+// TestOutputQuietRoundTrip: output.quiet set in a repo .gitl.yaml and via the
+// GITL_OUTPUT_QUIET env var (reachable through AutomaticEnv because the key is
+// registered in defaults() — same quirk as the Azure/cache.remote keys) both
+// survive Load.
+func TestOutputQuietRoundTrip(t *testing.T) {
+	t.Run("from .gitl.yaml", func(t *testing.T) {
+		dir := t.TempDir()
+		writeFile(t, filepath.Join(dir, ".gitl.yaml"), "output:\n  quiet: true\n")
+		cfg, err := Load(Options{
+			RepoDir:      dir,
+			PersonalPath: filepath.Join(dir, "does-not-exist.yaml"),
+		})
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if !cfg.Output.Quiet {
+			t.Error("output.quiet from .gitl.yaml = false, want true")
+		}
+	})
+
+	t.Run("from GITL_OUTPUT_QUIET", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("GITL_OUTPUT_QUIET", "true")
+		cfg, err := Load(Options{
+			RepoDir:      dir,
+			PersonalPath: filepath.Join(dir, "does-not-exist.yaml"),
+		})
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if !cfg.Output.Quiet {
+			t.Error("output.quiet from GITL_OUTPUT_QUIET = false, want true")
+		}
+	})
 }
 
 // TestEnvCacheRemoteKeys proves the cache.remote.* keys are reachable via env.
@@ -398,6 +438,109 @@ func TestValidateNormalizesOutputFormatCase(t *testing.T) {
 	}
 	if cfg.Output.Format != "md" {
 		t.Errorf("output.format = %q, want normalized \"md\"", cfg.Output.Format)
+	}
+}
+
+// TestValidateBadOutputFormatSuggestsNearest proves a plausible output.format
+// typo gets a "did you mean" hint appended to the existing error, which still
+// lists the full valid set.
+func TestValidateBadOutputFormatSuggestsNearest(t *testing.T) {
+	dir := t.TempDir()
+	personalPath := filepath.Join(dir, "config.yaml")
+	writeFile(t, personalPath, "output:\n  format: jsn\n")
+	_, err := Load(Options{RepoDir: dir, PersonalPath: personalPath})
+	if err == nil {
+		t.Fatal("expected error for output.format = \"jsn\"")
+	}
+	if !strings.Contains(err.Error(), `did you mean "json"`) {
+		t.Errorf("error %q does not suggest \"json\"", err)
+	}
+	if !strings.Contains(err.Error(), "md|text|json") {
+		t.Errorf("error %q does not mention the valid options md|text|json", err)
+	}
+}
+
+// TestValidateBadFailOnSuggestsNearest proves a plausible policy.fail_on typo
+// gets a "did you mean" hint alongside the full valid set.
+func TestValidateBadFailOnSuggestsNearest(t *testing.T) {
+	dir := t.TempDir()
+	personalPath := filepath.Join(dir, "config.yaml")
+	writeFile(t, personalPath, "policy:\n  fail_on: hgih\n")
+	_, err := Load(Options{RepoDir: dir, PersonalPath: personalPath})
+	if err == nil {
+		t.Fatal("expected error for policy.fail_on = \"hgih\"")
+	}
+	if !strings.Contains(err.Error(), `did you mean "high"`) {
+		t.Errorf("error %q does not suggest \"high\"", err)
+	}
+	if !strings.Contains(err.Error(), "never|low|medium|high") {
+		t.Errorf("error %q does not mention the valid options never|low|medium|high", err)
+	}
+}
+
+// TestValidateBadProviderSuggestsNearest proves llm.provider is now validated
+// at config-load time (a closed set of five) and a plausible typo gets a
+// "did you mean" hint.
+func TestValidateBadProviderSuggestsNearest(t *testing.T) {
+	dir := t.TempDir()
+	personalPath := filepath.Join(dir, "config.yaml")
+	writeFile(t, personalPath, "llm:\n  provider: opneai\n")
+	_, err := Load(Options{RepoDir: dir, PersonalPath: personalPath})
+	if err == nil {
+		t.Fatal("expected error for llm.provider = \"opneai\"")
+	}
+	if !strings.Contains(err.Error(), `did you mean "openai"`) {
+		t.Errorf("error %q does not suggest \"openai\"", err)
+	}
+	if !strings.Contains(err.Error(), "llm.provider must be one of") {
+		t.Errorf("error %q does not name llm.provider with its valid set", err)
+	}
+}
+
+// TestValidateBadProviderNoSuggestionForGarbage pins the negative contract:
+// wildly-unrelated input still errors and lists the valid providers, but gets
+// NO "did you mean" hint (suggesting a random provider would be noise).
+func TestValidateBadProviderNoSuggestionForGarbage(t *testing.T) {
+	dir := t.TempDir()
+	personalPath := filepath.Join(dir, "config.yaml")
+	writeFile(t, personalPath, "llm:\n  provider: xyz123\n")
+	_, err := Load(Options{RepoDir: dir, PersonalPath: personalPath})
+	if err == nil {
+		t.Fatal("expected error for llm.provider = \"xyz123\"")
+	}
+	if strings.Contains(err.Error(), "did you mean") {
+		t.Errorf("error %q must not contain a suggestion for garbage input", err)
+	}
+	if !strings.Contains(err.Error(), "openai|ollama|azure_openai|anthropic|gemini") {
+		t.Errorf("error %q does not list the valid providers", err)
+	}
+}
+
+// TestValidateRejectsUnknownProvider guards the offline-mode gap: previously a
+// bad provider with an empty api_key silently ran offline and never errored.
+// Provider is now validated at load time, key or no key.
+func TestValidateRejectsUnknownProvider(t *testing.T) {
+	dir := t.TempDir()
+	personalPath := filepath.Join(dir, "config.yaml")
+	// No api_key → offline mode; the provider check must still fire.
+	writeFile(t, personalPath, "llm:\n  provider: notaprovider\n")
+	if _, err := Load(Options{RepoDir: dir, PersonalPath: personalPath}); err == nil {
+		t.Error("expected error for llm.provider = \"notaprovider\" (offline mode must not mask it)")
+	}
+}
+
+// TestValidateNormalizesProviderCase proves a mixed-case provider is accepted
+// and normalized to lowercase, mirroring the fail_on/format pattern.
+func TestValidateNormalizesProviderCase(t *testing.T) {
+	dir := t.TempDir()
+	personalPath := filepath.Join(dir, "config.yaml")
+	writeFile(t, personalPath, "llm:\n  provider: OpenAI\n")
+	cfg, err := Load(Options{RepoDir: dir, PersonalPath: personalPath})
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.LLM.Provider != "openai" {
+		t.Errorf("llm.provider = %q, want normalized \"openai\"", cfg.LLM.Provider)
 	}
 }
 

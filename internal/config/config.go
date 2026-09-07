@@ -20,6 +20,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"text/template"
 	"time"
@@ -29,6 +30,7 @@ import (
 
 	"github.com/akomyagin/gitl/internal/llm"
 	"github.com/akomyagin/gitl/internal/render"
+	"github.com/akomyagin/gitl/internal/suggest"
 )
 
 // Config is the fully merged, validated configuration for one gitl invocation.
@@ -132,6 +134,12 @@ type OutputConfig struct {
 	// terminal and the format is md/text (Item 1). Disabled by --no-stream or in
 	// offline/json/non-TTY contexts.
 	Stream bool `mapstructure:"stream"`
+	// Quiet suppresses the informational offline-mode banners on stderr (U9):
+	// the "using deterministic offline review" notice and the changelog --ai
+	// fallback notice. Errors, the rendered review/risk output, and the
+	// --fail-on gate are never affected. Also reachable per-invocation via the
+	// --quiet flag and the GITL_QUIET env var (see internal/cli wantQuiet).
+	Quiet bool `mapstructure:"quiet"`
 }
 
 // DiffConfig bounds the diff sent to the LLM: max_diff_bytes is the truncation
@@ -211,17 +219,21 @@ func defaults() map[string]any {
 		// GITL_LLM_AZURE_OPENAI_* env vars — env vars are only consulted for
 		// keys viper already knows about (same quirk as the policy list keys,
 		// see TestEnvPolicyListKeys).
-		"llm.azure_openai.endpoint":             "",
-		"llm.azure_openai.deployment":           "",
-		"llm.azure_openai.api_version":          "",
-		"cost.max_cost_usd":                     0.50,
-		"cost.warn_at_usd":                      0.10,
-		"cost.price_per_1m_input":               0.0,
-		"cost.price_per_1m_output":              0.0,
-		"output.format":                         "md",
-		"output.color":                          true,
-		"output.template_file":                  "",
-		"output.stream":                         true,
+		"llm.azure_openai.endpoint":    "",
+		"llm.azure_openai.deployment":  "",
+		"llm.azure_openai.api_version": "",
+		"cost.max_cost_usd":            0.50,
+		"cost.warn_at_usd":             0.10,
+		"cost.price_per_1m_input":      0.0,
+		"cost.price_per_1m_output":     0.0,
+		"output.format":                "md",
+		"output.color":                 true,
+		"output.template_file":         "",
+		"output.stream":                true,
+		// Registered so viper's AutomaticEnv surfaces GITL_OUTPUT_QUIET (same
+		// quirk as the Azure/policy keys below); the short documented env var
+		// GITL_QUIET is read directly by internal/cli wantQuiet.
+		"output.quiet":                          false,
 		"prompt.system_template_file":           "",
 		"prompt.changelog_system_template_file": "",
 		"diff.max_diff_bytes":                   120000,
@@ -455,6 +467,18 @@ func bindChangedFlags(v *viper.Viper, flags *pflag.FlagSet) error {
 	return bindErr
 }
 
+// enumErr builds a validation error for an enum-like key, appending a
+// "(did you mean %q?)" hint when input is a plausible typo of one of valid.
+// When no near match exists the message is byte-for-byte identical to the
+// plain "must be one of" form.
+func enumErr(key, input, oneOf string, valid []string) error {
+	lc := strings.ToLower(strings.TrimSpace(input))
+	if s, ok := suggest.Closest(lc, valid); ok {
+		return fmt.Errorf("%s must be one of %s, got %q (did you mean %q?)", key, oneOf, input, s)
+	}
+	return fmt.Errorf("%s must be one of %s, got %q", key, oneOf, input)
+}
+
 // validate checks invariants that must hold before the config is used. It also
 // normalizes policy.fail_on to lowercase so downstream comparisons don't need
 // to re-normalize.
@@ -475,9 +499,23 @@ func (c *Config) validate() error {
 	// validFailOnLevels is derived from llm.ValidFailOnLevel (single source of
 	// truth in the llm package) so config validation and comparison never diverge.
 	if !llm.ValidFailOnLevel(failOn) {
-		return fmt.Errorf("policy.fail_on must be one of never|low|medium|high, got %q", c.Policy.FailOn)
+		return enumErr("policy.fail_on", c.Policy.FailOn, "never|low|medium|high", llm.FailOnLevels())
 	}
 	c.Policy.FailOn = failOn
+
+	// llm.provider is a closed set of five, validated here so a typo'd
+	// provider fails loudly at config-load time — including in offline mode,
+	// where the bad value would otherwise be silently replaced by the offline
+	// provider and never reach llm.NewClient's dispatch-time check. Normalized
+	// to lowercase, mirroring policy.fail_on/output.format.
+	provider := strings.ToLower(strings.TrimSpace(c.LLM.Provider))
+	if provider == "" {
+		provider = llm.ProviderOpenAI // matches defaults()["llm.provider"]
+	}
+	if !slices.Contains(llm.Providers(), provider) {
+		return enumErr("llm.provider", c.LLM.Provider, strings.Join(llm.Providers(), "|"), llm.Providers())
+	}
+	c.LLM.Provider = provider
 
 	// output.format is validated here — not only inside internal/render — so a
 	// misspelled value (e.g. "jsn") fails at config-load time, BEFORE a paid
@@ -488,7 +526,7 @@ func (c *Config) validate() error {
 	case render.FormatMarkdown, render.FormatText, render.FormatJSON, "":
 		// valid
 	default:
-		return fmt.Errorf("output.format must be one of md|text|json, got %q", c.Output.Format)
+		return enumErr("output.format", c.Output.Format, "md|text|json", []string{"md", "text", "json"})
 	}
 	c.Output.Format = format
 

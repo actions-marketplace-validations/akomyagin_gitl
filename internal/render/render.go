@@ -28,6 +28,10 @@ const (
 	FormatJSON     Format = "json"
 )
 
+// FormatNames is the canonical --format value set, in help-text order
+// (md | text | json). Used for shell completion of the enum-valued flag.
+var FormatNames = []string{string(FormatMarkdown), string(FormatText), string(FormatJSON)}
+
 // SchemaVersion is the JSON output schema version (§7.4). Bumped only on a
 // breaking change (renaming/removing a field or changing a type); adding an
 // optional field does not change it.
@@ -53,6 +57,20 @@ type Artifact struct {
 	// ReviewMarkdown is the model's review body with the trailing risk block
 	// already stripped.
 	ReviewMarkdown string
+	// DurationMS is the wall-clock of the review run, in milliseconds. Stamped
+	// by the entry points (RunReviewCore / the CLI runReview), not by the
+	// artifact builder.
+	DurationMS int64
+	// Cache is the run's cache metadata (hit + configured tier). Stamped
+	// alongside DurationMS.
+	Cache CacheMeta
+}
+
+// CacheMeta is the run's cache metadata: whether the review was served from
+// the LLM response cache, and which cache topology was in effect.
+type CacheMeta struct {
+	Hit  bool
+	Tier string // "none" | "local" | "tiered"
 }
 
 // Stats are the aggregate diff counts for a review.
@@ -71,13 +89,22 @@ type Commit struct {
 	Subject string
 }
 
-// Render writes the artifact in the requested format to w.
+// Render writes the artifact in the requested format to w, without color.
 func Render(w io.Writer, art Artifact, format Format) error {
+	return RenderColor(w, art, format, false)
+}
+
+// RenderColor behaves like Render, additionally wrapping the risk level token
+// of the md/text header in ANSI color when color is true. JSON is never
+// colored: renderJSON emits the risk fields structurally and takes no color
+// parameter, keeping the machine contract free of escape bytes by
+// construction.
+func RenderColor(w io.Writer, art Artifact, format Format, color bool) error {
 	switch format {
 	case FormatMarkdown, "":
-		return renderMarkdown(w, art)
+		return renderMarkdown(w, art, color)
 	case FormatText:
-		return renderText(w, art)
+		return renderText(w, art, color)
 	case FormatJSON:
 		return renderJSON(w, art)
 	default:
@@ -102,14 +129,21 @@ func TemplateFuncs() template.FuncMap { return tmplFuncs }
 // outputTemplateFile is ignored (a warning is logged via slog.Warn when a path
 // was set, since it has no effect on those formats).
 func RenderWithTemplate(w io.Writer, art Artifact, format Format, outputTemplateFile string) error {
+	return RenderWithTemplateColor(w, art, format, outputTemplateFile, false)
+}
+
+// RenderWithTemplateColor behaves like RenderWithTemplate, additionally
+// colorizing the built-in risk header when color is true (see RenderColor).
+// Custom-template output is never colorized — the user owns the template.
+func RenderWithTemplateColor(w io.Writer, art Artifact, format Format, outputTemplateFile string, color bool) error {
 	if format != FormatMarkdown && format != "" {
 		if outputTemplateFile != "" {
 			slog.Warn("output.template_file is ignored for non-markdown format", "format", string(format))
 		}
-		return Render(w, art, format)
+		return RenderColor(w, art, format, color)
 	}
 	if outputTemplateFile == "" {
-		return Render(w, art, format)
+		return RenderColor(w, art, format, color)
 	}
 	name := filepath.Base(outputTemplateFile)
 	tmpl, err := template.New(name).Funcs(tmplFuncs).ParseFiles(outputTemplateFile)
@@ -150,21 +184,20 @@ func riskHeader(art Artifact) string {
 }
 
 // RiskHeaderLine returns the formatted risk header line for the given risk
-// fields. Used by the streaming path, which renders the header after [DONE]
-// rather than through the full Artifact renderer.
+// fields, without color. Used by the streaming path, which renders the header
+// after [DONE] rather than through the full Artifact renderer.
 func RiskHeaderLine(level, summary string, heuristic bool) string {
-	return sanitizeTerminal(riskHeader(Artifact{
-		RiskLevel:     level,
-		RiskSummary:   summary,
-		RiskHeuristic: heuristic,
-	}))
+	return RiskHeaderLineColored(level, summary, heuristic, false)
 }
 
-// renderMarkdown prepends the risk header to the review body.
-func renderMarkdown(w io.Writer, art Artifact) error {
+// renderMarkdown prepends the risk header to the review body. Header and body
+// are sanitized separately (equivalent to sanitizing the concatenation, since
+// they are joined by our own "\n\n") so that ANSI color — applied strictly
+// after sanitize — can wrap the level token in the header only, never the body.
+func renderMarkdown(w io.Writer, art Artifact, color bool) error {
 	body := strings.TrimRight(art.ReviewMarkdown, "\n")
-	out := riskHeader(art) + "\n\n" + body + "\n"
-	if _, err := io.WriteString(w, sanitizeTerminal(out)); err != nil {
+	out := riskHeaderColored(art, color) + "\n\n" + sanitizeTerminal(body+"\n")
+	if _, err := io.WriteString(w, out); err != nil {
 		return fmt.Errorf("render markdown: %w", err)
 	}
 	return nil
@@ -172,10 +205,16 @@ func renderMarkdown(w io.Writer, art Artifact) error {
 
 // renderText emits the Markdown content with #/**/backtick markup crudely
 // stripped. No real Markdown parser (§7.4) — this is intentionally rough.
-func renderText(w io.Writer, art Artifact) error {
+// Same header/body split as renderMarkdown; the header keeps the pre-color
+// pipeline order (stripMarkdown, then sanitize) with color applied last.
+func renderText(w io.Writer, art Artifact, color bool) error {
 	body := strings.TrimRight(art.ReviewMarkdown, "\n")
-	combined := riskHeader(art) + "\n\n" + body
-	if _, err := io.WriteString(w, sanitizeTerminal(stripMarkdown(combined)+"\n")); err != nil {
+	header := sanitizeTerminal(stripMarkdown(riskHeader(art)))
+	if color {
+		header = colorizeLevel(header, art.RiskLevel)
+	}
+	out := header + "\n\n" + sanitizeTerminal(stripMarkdown(body)+"\n")
+	if _, err := io.WriteString(w, out); err != nil {
 		return fmt.Errorf("render text: %w", err)
 	}
 	return nil
@@ -204,17 +243,31 @@ func stripMarkdown(s string) string {
 
 // jsonArtifact is the wire shape of the JSON output (§7.4). Field names are a
 // documented external contract — do not rename without bumping SchemaVersion.
+// duration_ms and cache are purely ADDITIVE run-metadata fields: consumers
+// that predate them see the same document plus two new keys, so SchemaVersion
+// stays 1 (additive fields do not bump the schema — same rule as the digest
+// risk_trend addition).
 type jsonArtifact struct {
-	SchemaVersion int          `json:"schema_version"`
-	GeneratedAt   string       `json:"generated_at"`
-	Range         string       `json:"range"`
-	Offline       bool         `json:"offline"`
-	Provider      string       `json:"provider"`
-	Model         string       `json:"model"`
-	Risk          jsonRisk     `json:"risk"`
-	Stats         jsonStats    `json:"stats"`
-	Commits       []jsonCommit `json:"commits"`
-	ReviewMD      string       `json:"review_markdown"`
+	SchemaVersion int           `json:"schema_version"`
+	GeneratedAt   string        `json:"generated_at"`
+	Range         string        `json:"range"`
+	Offline       bool          `json:"offline"`
+	Provider      string        `json:"provider"`
+	Model         string        `json:"model"`
+	DurationMS    int64         `json:"duration_ms"`
+	Cache         jsonCacheMeta `json:"cache"`
+	Risk          jsonRisk      `json:"risk"`
+	Stats         jsonStats     `json:"stats"`
+	Commits       []jsonCommit  `json:"commits"`
+	ReviewMD      string        `json:"review_markdown"`
+}
+
+// jsonCacheMeta is deliberately NOT omitempty: the object is always present so
+// consumers can unconditionally read cache.hit / cache.tier. tier "none" +
+// hit false is the honest representation of an uncached run.
+type jsonCacheMeta struct {
+	Hit  bool   `json:"hit"`
+	Tier string `json:"tier"`
 }
 
 type jsonRisk struct {
@@ -257,6 +310,8 @@ func renderJSON(w io.Writer, art Artifact) error {
 		Offline:       art.Offline,
 		Provider:      art.Provider,
 		Model:         art.Model,
+		DurationMS:    art.DurationMS,
+		Cache:         jsonCacheMeta{Hit: art.Cache.Hit, Tier: art.Cache.Tier},
 		Risk:          jsonRisk{Level: art.RiskLevel, Summary: art.RiskSummary, Heuristic: art.RiskHeuristic},
 		Stats: jsonStats{
 			Commits:      art.Stats.Commits,
